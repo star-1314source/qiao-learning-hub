@@ -1,0 +1,52 @@
+diff --git a/deeptutor/knowledge/manager.py b/deeptutor/knowledge/manager.py
+index 6e840c4..3de5b4c 100644
+--- a/deeptutor/knowledge/manager.py
++++ b/deeptutor/knowledge/manager.py
+@@ -2521,10 +2521,18 @@ class KnowledgeBaseManager:
+ 
+     def get_all_web_sources(self) -> list[tuple[str, dict]]:
+         """Scan every KB and return (kb_name, source_dict) pairs."""
++        # 只为每个 KB 直接读一次 metadata.json；不要循环调用 get_web_sources()
++        # （它每次都会重跑 list_knowledge_bases → 全量配置重载/deepcopy，
++        # 几百个 KB 时一次枚举就要十几秒，放在事件循环里会把 8001 拖死）。
+         result = []
+         for kb_name in self.list_knowledge_bases():
+-            for source in self.get_web_sources(kb_name):
+-                result.append((kb_name, source))
++            metadata = self._read_kb_metadata(self.base_dir / kb_name / "metadata.json")
++            sources = metadata.get("web_sources", [])
++            if not isinstance(sources, list):
++                continue
++            for source in sources:
++                if isinstance(source, dict):
++                    result.append((kb_name, source))
+         return result
+ 
+     @staticmethod
+diff --git a/deeptutor/services/web_source/scheduler.py b/deeptutor/services/web_source/scheduler.py
+index 21ff4c5..01ffd4b 100644
+--- a/deeptutor/services/web_source/scheduler.py
++++ b/deeptutor/services/web_source/scheduler.py
+@@ -146,7 +146,9 @@ class WebSourceSyncScheduler:
+     async def _synchronize_sources(self) -> None:
+         from deeptutor.multi_user.paths import LOCAL_ADMIN_ID, USERS_ROOT
+ 
+-        manager = self._manager_for_owner(LOCAL_ADMIN_ID)
++        # Loading the KB manager reconciles every knowledge base (slow with hundreds of
++        # KBs); keep it off the event loop so health checks stay responsive.
++        manager = await asyncio.to_thread(self._manager_for_owner, LOCAL_ADMIN_ID)
+         owner_ids = [LOCAL_ADMIN_ID, *(path.name for path in USERS_ROOT.glob("*") if path.is_dir())]
+         # The first manager call above also validates the configured admin path.
+         del manager
+@@ -157,7 +159,10 @@ class WebSourceSyncScheduler:
+             owner_sources: dict[tuple[str, str, str], dict[str, Any]] = {}
+             try:
+                 owner_manager = await asyncio.to_thread(self._manager_for_owner, owner_id)
+-                for kb_name, source in owner_manager.get_all_web_sources():
++                # 枚举全部 KB 的 web sources 可能很慢（要逐个读 metadata、可能重载目录），
++                # 必须放到线程里，不能让同步调用卡住事件循环（会导致 8001 健康检查超时）
++                enumerated = await asyncio.to_thread(owner_manager.get_all_web_sources)
++                for kb_name, source in enumerated:
+                     if not source.get("enabled", True) or not source.get("auto_sync_enabled", True):
+                         continue
+                     source_id = str(source.get("id") or "")

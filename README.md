@@ -96,3 +96,13 @@ python hubd.py autostart on|off|status                 # 开机自启开关 / �
 - **放宽启动等待与宽限**：OpenMAIC 480s / 420s，DeepTutor 后端 300s / 150s（探测超时 25s），本地嵌入 180s / 120s，DeepTutor 前端 240s / 120s。避免清缓存后首次全量编译被健康检查误判死亡而反复杀重启。
 - **脱离命令行进程组启动子进程**：子进程用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`（非 Windows 为 0）启动，避免启动它的宿主机命令行会话结束时按进程树清场，把全套服务带走。
 - 背景：2026-12-20 23:05–23:21 OpenMAIC 的 Turbopack 连续 panic，叠加 C 盘只剩 2.3MB，8001 长时间处于重启循环（表现为 `WinError 10061`）。以上修复后 7 项全部 `[OK]`、重启次数 0，稳定运行。
+
+## 2026-12-21 01:10 补充修复：DeepTutor 后端事件循环卡死（8001 timed out）
+
+- **现象**：8001 仍监听，但 `/api/hub/health` 25 秒不返回；`py-spy dump` 显示主线程卡在 `WebSourceSyncScheduler._loop → _synchronize_sources → get_all_web_sources → list_knowledge_bases`，GIL 长期被占（CPU 跑满 1 核，日志停止输出）。
+- **根因**：知识库已累积 261 个，`KnowledgeBaseManager.get_all_web_sources()` 对每个库都调用一次 `get_web_sources()`，而后者每次都会重跑 `list_knowledge_bases()` → 全量重载并 deepcopy 755KB 的 `kb_config.json`；实测单次枚举 **11.59 秒**。WebSource 调度器每 15 秒在事件循环里同步跑一次，把 8001 拖死，hubd 健康检查因此超时。
+- **修复**（`DeepTutor`，补丁 `patches/2026-12-21-deeptutor-web-source-scan.patch`）：
+  - `manager.py` 的 `get_all_web_sources()` 改为：`list_knowledge_bases()` 只调一次，再直接为每个库读一次 `metadata.json` 里的 `web_sources`。实测枚举耗时 **11.59s → 0.14s（首次）/ 0.04s**。
+  - `scheduler.py` 枚举调用改为 `await asyncio.to_thread(owner_manager.get_all_web_sources)`，即使以后变慢也不阻塞事件循环。
+  - 应用方法：在 `C:/Users/ASUS/Desktop/qiao/DeepTutor` 下 `git apply patches/2026-12-21-deeptutor-web-source-scan.patch`（备份文件 `*.bak-20261221` 已留）。
+- **验证**：结束卡死进程后由守护自动重启（PID 5316，重启计数 2）；`/api/hub/health` 200 约 12–15ms、`/api/hub/context` 200 约 18–33ms，跨过同步周期仍稳定，进程 CPU 4 秒仅 0.05s。
